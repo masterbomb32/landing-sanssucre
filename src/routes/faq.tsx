@@ -9,6 +9,11 @@ import {
   AccordionItem,
   AccordionTrigger,
 } from "@/components/ui/accordion";
+import { useWebMCP } from "use-webmcp-tool";
+import { runWebMCPTool } from "@/lib/webmcp-telemetry";
+
+const NO_ARGS_SCHEMA = { type: "object", properties: {}, additionalProperties: false } as const;
+const READ_UNTRUSTED = { readOnlyHint: true, untrustedContentHint: true } as const;
 
 interface Faq {
   id: string;
@@ -17,9 +22,8 @@ interface Faq {
 }
 
 export const Route = createFileRoute("/faq")({
-  validateSearch: (search: Record<string, unknown>) => ({
-    preview: search.preview === "1" || search.preview === 1 ? 1 : undefined,
-  }),
+  validateSearch: (search: Record<string, unknown>): { preview?: 1 } =>
+    search["preview"] === "1" || search["preview"] === 1 ? { preview: 1 } : {},
   head: () => ({
     meta: [
       { title: "FAQ — Sans Sucre" },
@@ -76,6 +80,20 @@ function FaqPage() {
       cancelled = true;
     };
   }, [preview, fetchPreview]);
+
+  useWebMCP({
+    name: "list_faqs",
+    description:
+      "List the questions and answers currently shown on the Sans Sucre FAQ page about the opening day rewards.",
+    inputSchema: NO_ARGS_SCHEMA,
+    annotations: READ_UNTRUSTED,
+    execute: () =>
+      runWebMCPTool("list_faqs", () => {
+        if (faqs === null) return "The FAQ list is still loading; try again shortly.";
+        if (faqs.length === 0) return "No questions published yet.";
+        return faqs.map((f) => `Q: ${f.question}\nA: ${f.answer}`).join("\n\n");
+      }),
+  });
 
   // FAQPage JSON-LD for SEO
   const jsonLd = {

@@ -46,6 +46,43 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { useStaffPush } from "@/hooks/use-staff-push";
 import { sendTestStaffPush } from "@/lib/push.functions";
 import { Bell, BellOff } from "lucide-react";
+import { useWebMCP } from "use-webmcp-tool";
+import { runWebMCPTool } from "@/lib/webmcp-telemetry";
+
+const STATUS_FILTERS = ["all", "active", "redeemed", "voided"] as const;
+type StatusFilter = (typeof STATUS_FILTERS)[number];
+
+const NO_ARGS_SCHEMA = { type: "object", properties: {}, additionalProperties: false } as const;
+const READ_ONLY = { readOnlyHint: true } as const;
+const READ_UNTRUSTED = { readOnlyHint: true, untrustedContentHint: true } as const;
+const LIST_SIGNUPS_SCHEMA = {
+  type: "object",
+  properties: {
+    limit: {
+      type: "integer",
+      minimum: 1,
+      maximum: 50,
+      description: "How many rows to return from the top of the table (1-50). Defaults to 20.",
+    },
+  },
+  additionalProperties: false,
+} as const;
+const FILTER_SIGNUPS_SCHEMA = {
+  type: "object",
+  properties: {
+    search: {
+      type: "string",
+      description: "Text to search by name, mobile, email or code. An empty string clears the search.",
+    },
+    status: {
+      type: "string",
+      enum: ["all", "active", "redeemed", "voided"],
+      description: "Which signups to show by status.",
+    },
+    hide_voided: { type: "boolean", description: "Whether voided signups are hidden from the table." },
+  },
+  additionalProperties: false,
+} as const;
 
 export const Route = createFileRoute("/admin/")({
   component: Dashboard,
@@ -110,7 +147,7 @@ function Dashboard() {
     const v = window.localStorage.getItem("admin:hideVoided");
     return v === null ? true : v === "1";
   });
-  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "redeemed" | "voided">("all");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
   const updateSignupFn = useServerFn(updateSignup);
@@ -359,6 +396,79 @@ function Dashboard() {
     notifyRedeemFn({ data: { code } }).catch(() => undefined);
     load();
   };
+
+  /** Applies table filters; validates everything first so nothing is half-applied. */
+  const applyFilters = (input: { search?: unknown; status?: unknown; hide_voided?: unknown }) => {
+    if (input.search !== undefined && typeof input.search !== "string")
+      throw new Error("search must be text.");
+    if (input.status !== undefined && !STATUS_FILTERS.includes(input.status as StatusFilter))
+      throw new Error("Unknown status; expected all, active, redeemed, or voided.");
+    if (input.hide_voided !== undefined && typeof input.hide_voided !== "boolean")
+      throw new Error("hide_voided must be true or false.");
+    if (input.search === undefined && input.status === undefined && input.hide_voided === undefined)
+      throw new Error("Provide at least one of search, status, or hide_voided.");
+    if (input.search !== undefined) setQ(input.search);
+    if (input.status !== undefined) setStatusFilter(input.status as StatusFilter);
+    if (input.hide_voided !== undefined) setHideVoided(input.hide_voided);
+  };
+
+  useWebMCP({
+    name: "get_dashboard_summary",
+    description:
+      "Read the signup, redemption, traffic, share and feedback totals shown on the Sans Sucre admin dashboard for the selected date range.",
+    inputSchema: NO_ARGS_SCHEMA,
+    annotations: READ_ONLY,
+    execute: () =>
+      runWebMCPTool("get_dashboard_summary", () => {
+        if (rows === null) return "The dashboard is still loading; try again shortly.";
+        const rate = stats.total ? `${Math.round((stats.redeemed / stats.total) * 100)}%` : "n/a";
+        const rewards = REWARDS.map((r) => `${r.title}: ${stats.byReward[r.id] ?? 0}`).join(", ");
+        return [
+          `Range: ${range}`,
+          `Total signups: ${stats.total} (today: ${stats.today})`,
+          `Redeemed: ${stats.redeemed} (rate ${rate})`,
+          `By reward: ${rewards}`,
+          `Page views: ${landingStats.totalVisits}, unique visitors: ${landingStats.uniqueVisitors}, visitor-to-signup: ${landingStats.conv}%`,
+          `Share actions: ${shareStats.total}`,
+          `Feedback: ${feedbackStats.total} responses, average ${feedbackStats.total ? feedbackStats.avg.toFixed(1) : "n/a"}`,
+          `Mailing list subscribers: ${mailing.length}`,
+        ].join("\n");
+      }),
+  });
+
+  useWebMCP({
+    name: "list_visible_signups",
+    description:
+      "List the signups currently shown in the admin table, respecting the active search and status filters. Returns code, name, reward and status.",
+    inputSchema: LIST_SIGNUPS_SCHEMA,
+    annotations: READ_UNTRUSTED,
+    execute: (args: { limit?: unknown }) =>
+      runWebMCPTool("list_visible_signups", () => {
+        const limit = args?.limit;
+        if (limit !== undefined && (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 50))
+          throw new Error("limit must be a whole number from 1 to 50.");
+        if (rows === null) return "The signups are still loading; try again shortly.";
+        if (filtered.length === 0) return "No signups shown.";
+        const take = limit ?? 20;
+        const lines = filtered.slice(0, take).map((r) => {
+          const status = r.redeemed_at ? "Redeemed" : r.voided_at ? "Voided" : "Reserved";
+          return `${r.redemption_code}: ${r.name} · ${getReward(r.reward_choice)?.title ?? r.reward_choice} · ${status}`;
+        });
+        return `Showing ${lines.length} of ${filtered.length} signups:\n${lines.join("\n")}`;
+      }),
+  });
+
+  useWebMCP({
+    name: "filter_signups",
+    description:
+      "Change which signups the admin table shows: set the search text, the status filter, or whether voided signups are hidden.",
+    inputSchema: FILTER_SIGNUPS_SCHEMA,
+    execute: (args: { search?: unknown; status?: unknown; hide_voided?: unknown }) =>
+      runWebMCPTool("filter_signups", () => {
+        applyFilters(args ?? {});
+        return "Filters updated. Call list_visible_signups to read the table.";
+      }),
+  });
 
   if (rows === null) {
     return (

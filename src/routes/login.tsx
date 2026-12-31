@@ -7,6 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Loader2 } from "lucide-react";
 import logo from "@/assets/sanssucre-logo.png";
 import { toast } from "sonner";
+import { oauthReturnPath } from "@/lib/oauth-return-path";
 
 export const Route = createFileRoute("/login")({
   head: () => ({
@@ -15,17 +16,16 @@ export const Route = createFileRoute("/login")({
       { name: "robots", content: "noindex" },
     ],
   }),
-  validateSearch: (s: Record<string, unknown>) => ({
-    next: typeof s.next === "string" ? s.next : undefined,
-  }),
+  validateSearch: (s: Record<string, unknown>): { next?: string } =>
+    typeof s["next"] === "string" ? { next: s["next"] } : {},
   component: LoginPage,
 });
 
 /** Only allow same-origin relative paths as a post-login redirect. */
 function safeNext(next?: string) {
   if (!next) return undefined;
-  if (!next.startsWith("/") || next.startsWith("//")) return undefined;
-  return next;
+  const path = oauthReturnPath(next);
+  return path === "/" ? undefined : path;
 }
 
 function LoginPage() {
@@ -45,7 +45,7 @@ function LoginPage() {
         const { error } = await supabase.auth.signUp({
           email,
           password,
-          options: { emailRedirectTo: window.location.origin + (target ?? "/admin") },
+          options: { emailRedirectTo: new URL(target ?? "/admin", window.location.origin).href },
         });
         if (error) throw error;
         toast.success("Account created.");
